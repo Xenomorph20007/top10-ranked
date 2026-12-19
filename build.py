@@ -30,10 +30,10 @@ if PREFIX:
 DATA = "data/state.json"     # committed back to the repo: ID cache + current lists
 
 CATALOGS = [
-    ("movie", "top10-today-movies", "\U0001F525 Top 10 Today", "today"),
-    ("series", "top10-today-series", "\U0001F525 Top 10 Today", "today"),
-    ("movie", "top10-week-movies", "\U0001F4C5 Top 10 This Week", "week"),
-    ("series", "top10-week-series", "\U0001F4C5 Top 10 This Week", "week"),
+    ("movie", "top10-today-movies", "\U0001F525 Daily Top 10 Movies", "today"),
+    ("series", "top10-today-series", "\U0001F525 Daily Top 10 Series", "today"),
+    ("movie", "top10-week-movies", "\U0001F4C5 Weekly Top 10 Movies", "week"),
+    ("series", "top10-week-series", "\U0001F4C5 Weekly Top 10 Series", "week"),
 ]
 LABEL = {"today": "TODAY", "week": "THIS WEEK"}
 client = httpx.Client(headers=UA, timeout=30, follow_redirects=True)
@@ -255,16 +255,18 @@ def site(state):
             f.write("<!doctype html><title>404</title>Not found")
     shutil.copy("logo.png", f"{OUT}/logo.png")
     open(f"{OUT}/.nojekyll", "w").close()
-    manifest = {
-        "id": "community.top10.ranked", "version": "1.0.0", "name": "Top 10 Ranked",
-        "description": "Global Top 10 movies and series, today and this week, with numbered 1-10 "
-                       "posters. Ranked by TMDB worldwide trending (FlixPatrol charts when reachable).",
-        "logo": f"{BASE}/logo.png", "resources": ["catalog"], "types": ["movie", "series"],
-        "idPrefixes": ["tt"],
-        "catalogs": [{"type": t, "id": i, "name": n, "extra": []} for t, i, n, _ in CATALOGS],
-        "behaviorHints": {"configurable": False, "configurationRequired": False},
-    }
-    write(f"{OUT}/manifest.json", manifest)
+    def manifest(code, base):
+        cats = [c for c, on in zip(CATALOGS, code) if on == "1"]
+        return {
+            "id": "community.top10.ranked", "version": "1.1.0", "name": "Top 10 Ranked",
+            "description": "Global Daily and Weekly Top 10 movies and series with numbered 1-10 posters. "
+                           "Ranked by TMDB worldwide trending. Tap Configure to choose which lists show.",
+            "logo": f"{BASE}/logo.png", "resources": ["catalog"], "types": ["movie", "series"],
+            "idPrefixes": ["tt"],
+            "catalogs": [{"type": t, "id": i, "name": n, "extra": []} for t, i, n, _ in cats],
+            "behaviorHints": {"configurable": True, "configurationRequired": False},
+        }
+    catalog_files = {}
     cards = []
     for typ, cid, name, period in CATALOGS:
         data = state.get(period, {})
@@ -286,25 +288,68 @@ def site(state):
                           "description": f"#{rank} worldwide "
                                          f"{'today' if period == 'today' else 'this week'}"})
             cards.append((name, typ, rank, rel if src else None, m["name"]))
-        write(f"{OUT}/catalog/{typ}/{cid}.json", {"metas": metas, "cacheMaxAge": 3 * 3600})
+        catalog_files[f"catalog/{typ}/{cid}.json"] = {"metas": metas, "cacheMaxAge": 3 * 3600}
+
+    # every on/off combination gets its own folder: c1010/manifest.json etc. (1 = shown)
+    redirect = f'<!doctype html><meta http-equiv="refresh" content="0;url={BASE}/configure/">'
+    for n in range(1, 16):
+        code = format(n, "04b")
+        d = f"{OUT}/c{code}"
+        write(f"{d}/manifest.json", manifest(code, f"{BASE}/c{code}"))
+        for rel, obj in catalog_files.items():
+            write(f"{d}/{rel}", obj)
+        os.makedirs(f"{d}/configure", exist_ok=True)
+        with open(f"{d}/configure/index.html", "w") as f:
+            f.write(redirect)
+    write(f"{OUT}/manifest.json", manifest("1111", BASE))          # original link = all four
+    for rel, obj in catalog_files.items():
+        write(f"{OUT}/{rel}", obj)
+
     host = BASE.split("://", 1)[1]
     def rows(name, typ):
-        imgs = "".join(f'<img loading=lazy src="{r}" alt="#{k} {htmllib.escape(n)}">'
+        imgs = "".join(f'<img loading=lazy src="{BASE}/{r}" alt="#{k} {htmllib.escape(n)}">'
                        for nm, t, k, r, n in cards if nm == name and t == typ and r)
-        return f"<h2>{name.split(' ', 1)[1]} &middot; {'Movies' if typ == 'movie' else 'Series'}</h2><div class=row>{imgs}</div>"
+        return f"<h2>{name.split(' ', 1)[1]}</h2><div class=row>{imgs}</div>"
+    css = """body{margin:0;background:#0c1410;color:#eef4ef;font:16px/1.5 system-ui,sans-serif;padding:24px max(4vw,16px)}
+h1{font-size:36px;margin:0}h2{font-size:22px;margin:28px 0 10px}.m{color:#9db0a4}
+a.b,button.b{display:inline-block;background:#b6f23a;color:#0c1410;font-weight:700;border:0;border-radius:10px;padding:14px 18px;margin:10px 8px 0 0;text-decoration:none;font-size:16px}
+code{display:block;background:#13201a;border:1px solid #22362b;padding:12px;border-radius:8px;word-break:break-all;margin-top:12px}
+.row{display:flex;gap:10px;overflow-x:auto}.row img{height:240px;border-radius:8px}
+label.t{display:flex;align-items:center;justify-content:space-between;gap:16px;background:#13201a;border:1px solid #22362b;border-radius:12px;padding:16px;margin:10px 0;max-width:520px;font-weight:600}
+label.t input{appearance:none;width:52px;height:30px;border-radius:15px;background:#33443a;position:relative;flex:none;cursor:pointer}
+label.t input:after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#eef4ef;transition:left .15s}
+label.t input:checked{background:#b6f23a}label.t input:checked:after{left:25px;background:#0c1410}
+.warn{color:#ff9b8a}"""
+    toggles = "".join(f'<label class=t>{htmllib.escape(n)}<input type=checkbox checked data-i={k}></label>'
+                      for k, (_, _, n, _) in enumerate(CATALOGS))
+    configure = f"""<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Top 10 Ranked - Configure</title><style>{css}</style>
+<h1>Top 10 Ranked</h1>
+<p class=m>Switch on the lists you want on your home screen, then install or copy the link.</p>
+{toggles}
+<p class="warn" id=none hidden>Turn at least one list on.</p>
+<div id=act><a class=b id=inst href="#">Install in Stremio</a><button class=b id=copy>Copy link for Nuvio</button>
+<code id=url></code></div>
+<p class=m>To change your choice later: remove the addon, then install it again with the new link.</p>
+<script>
+const base={json.dumps(BASE)},host={json.dumps(host)};
+const boxes=[...document.querySelectorAll("input[data-i]")];
+function upd(){{const code=boxes.map(b=>b.checked?"1":"0").join("");const none=code==="0000";
+document.getElementById("none").hidden=!none;document.getElementById("act").hidden=none;
+const p=code==="1111"?"":"/c"+code;document.getElementById("url").textContent=base+p+"/manifest.json";
+document.getElementById("inst").href="stremio://"+host+p+"/manifest.json";}}
+boxes.forEach(b=>b.addEventListener("change",upd));upd();
+document.getElementById("copy").onclick=e=>{{navigator.clipboard.writeText(document.getElementById("url").textContent);e.target.textContent="Copied";setTimeout(()=>e.target.textContent="Copy link for Nuvio",1500)}};
+</script></html>"""
+    os.makedirs(f"{OUT}/configure", exist_ok=True)
+    with open(f"{OUT}/configure/index.html", "w", encoding="utf-8") as f:
+        f.write(configure)
     body = "".join(rows(n, t) for t, _, n, _ in CATALOGS)
     page = f"""<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Top 10 Ranked</title><style>
-body{{margin:0;background:#0c1410;color:#eef4ef;font:16px/1.5 system-ui,sans-serif;padding:24px max(4vw,16px)}}
-h1{{font-size:40px;margin:0}}h2{{font-size:22px;margin:28px 0 10px}}.m{{color:#9db0a4}}
-a.b{{display:inline-block;background:#b6f23a;color:#0c1410;font-weight:700;border-radius:8px;padding:12px 18px;margin:12px 0;text-decoration:none}}
-code{{display:block;background:#13201a;border:1px solid #22362b;padding:12px;border-radius:8px;word-break:break-all}}
-.row{{display:flex;gap:10px;overflow-x:auto}}.row img{{height:240px;border-radius:8px}}</style>
+<title>Top 10 Ranked</title><style>{css}</style>
 <h1>Top 10 Ranked</h1>
-<p class=m>Today: {state.get('today',{}).get('date','?')} ({state.get('today',{}).get('source','')}) &middot;
-Week of {state.get('week',{}).get('date','?')} ({state.get('week',{}).get('source','')})</p>
-<a class=b href="stremio://{host}/manifest.json">Install in Stremio</a>
-<p class=m>For Nuvio, paste this into Addons:</p><code>{BASE}/manifest.json</code>{body}</html>"""
+<p class=m>Daily: {state.get('today',{}).get('date','?')} &middot; Weekly: week of {state.get('week',{}).get('date','?')} &middot; source {state.get('today',{}).get('source','')}</p>
+<a class=b href="{BASE}/configure/">Choose lists &amp; install</a>{body}</html>"""
     with open(f"{OUT}/index.html", "w", encoding="utf-8") as f:
         f.write(page)
 
