@@ -14,7 +14,8 @@ import datetime as dt, html as htmllib, json, os, re, shutil, sys, time, unicode
 from urllib.parse import quote
 
 import httpx
-from render import render
+import hashlib
+from render_nf import render
 
 BASE = os.environ.get("BASE_URL", "https://xenomorph20007.github.io/top10-ranked").rstrip("/")
 FP = "https://flixpatrol.com/top10/streaming/world/"
@@ -30,10 +31,10 @@ if PREFIX:
 DATA = "data/state.json"     # committed back to the repo: ID cache + current lists
 
 CATALOGS = [
-    ("movie", "top10-today-movies", "\U0001F525 Daily Top 10 Movies", "today"),
-    ("series", "top10-today-series", "\U0001F525 Daily Top 10 Series", "today"),
-    ("movie", "top10-week-movies", "\U0001F4C5 Weekly Top 10 Movies", "week"),
-    ("series", "top10-week-series", "\U0001F4C5 Weekly Top 10 Series", "week"),
+    ("movie", "top10-today-movies", "Top 10 Movies Today", "today"),
+    ("series", "top10-today-series", "Top 10 Series Today", "today"),
+    ("movie", "top10-week-movies", "Top 10 Movies This Week", "week"),
+    ("series", "top10-week-series", "Top 10 Series This Week", "week"),
 ]
 LABEL = {"today": "TODAY", "week": "THIS WEEK"}
 client = httpx.Client(headers=UA, timeout=30, follow_redirects=True)
@@ -210,7 +211,7 @@ def tmdb(state, periods):
                          params=params, headers=auth).json()
                 if ex.get("imdb_id"):
                     pp = it.get("poster_path")
-                    metas.append({"id": ex["imdb_id"], "name": it.get("title") or it.get("name"),
+                    metas.append({"id": ex["imdb_id"], "tmdb": it["id"], "name": it.get("title") or it.get("name"),
                                   "poster": f"https://image.tmdb.org/t/p/w780{pp}" if pp else None,
                                   "year": (it.get("release_date") or it.get("first_air_date") or "")[:4]})
                 if len(metas) == 10:
@@ -225,9 +226,82 @@ def tmdb(state, periods):
 
 
 # ---------------------------------------------------------------- output
+GENRE_SHORT = {"Science Fiction": "Sci-Fi", "Sci-Fi & Fantasy": "Sci-Fi", "Action & Adventure": "Action",
+               "War & Politics": "War", "TV Movie": "TV Movie", "Documentary": "Documentary"}
+
+
+def _days_ago(date_str):
+    try:
+        return (dt.date.today() - dt.date.fromisoformat(date_str[:10])).days
+    except Exception:
+        return None
+
+
+def enrich(m, typ):
+    """Adds genre, IMDb rating and a 'new' badge. Badges are worked out fresh on every run."""
+    info = {}
+    kind = "movie" if typ == "movie" else "tv"
+    auth = {"Authorization": f"Bearer {TMDB_KEY}"} if len(TMDB_KEY) > 40 else {}
+    params = {} if auth else {"api_key": TMDB_KEY}
+    # IMDb rating + genre from Cinemeta (Stremio's own metadata service)
+    try:
+        cm = get(f"{CINEMETA}/meta/{typ}/{m['id']}.json").json().get("meta", {})
+        r = cm.get("imdbRating")
+        if r and str(r).replace(".", "", 1).isdigit():
+            info["rating"] = f"{float(r):.1f}"
+        if cm.get("genres"):
+            info["genre"] = GENRE_SHORT.get(cm["genres"][0], cm["genres"][0])
+    except Exception as e:  # noqa
+        log.append(f"cinemeta meta {m['name']}: {e}")
+    if not TMDB_KEY:
+        return info
+    try:
+        tid = m.get("tmdb")
+        if not tid:
+            f = get(f"https://api.themoviedb.org/3/find/{m['id']}", params={**params, "external_source": "imdb_id"},
+                    headers=auth).json()
+            res = f.get("movie_results" if kind == "movie" else "tv_results") or []
+            tid = res[0]["id"] if res else None
+        if not tid:
+            return info
+        extra = {"append_to_response": "release_dates"} if kind == "movie" else {}
+        dd = get(f"https://api.themoviedb.org/3/{kind}/{tid}", params={**params, **extra}, headers=auth).json()
+        if "genre" not in info and dd.get("genres"):
+            g = dd["genres"][0]["name"]
+            info["genre"] = GENRE_SHORT.get(g, g)
+        if kind == "tv":
+            first = _days_ago(dd.get("first_air_date") or "")
+            last = dd.get("last_episode_to_air") or {}
+            season_start = None
+            for se in dd.get("seasons") or []:
+                if se.get("season_number") == last.get("season_number"):
+                    season_start = _days_ago(se.get("air_date") or "")
+            last_ep = _days_ago(last.get("air_date") or "")
+            if first is not None and 0 <= first <= 60:
+                info["badge"] = "New Series"
+            elif season_start is not None and 0 <= season_start <= 45 and (last.get("season_number") or 0) > 1:
+                info["badge"] = "New Season"
+            elif last_ep is not None and 0 <= last_ep <= 10:
+                info["badge"] = "New Episodes"
+        else:
+            digital = [r.get("release_date", "") for c in (dd.get("release_dates") or {}).get("results", [])
+                       for r in c.get("release_dates", []) if r.get("type") == 4]
+            dig = min((x for x in (_days_ago(d) for d in digital) if x is not None and x >= 0), default=None)
+            rel = _days_ago(dd.get("release_date") or "")
+            if dig is not None and dig <= 30:
+                info["badge"] = "Now Streaming"
+            elif rel is not None and 0 <= rel <= 45:
+                info["badge"] = "New"
+        if not m.get("poster") and dd.get("poster_path"):
+            m["poster"] = f"https://image.tmdb.org/t/p/w780{dd['poster_path']}"
+    except Exception as e:  # noqa
+        log.append(f"tmdb details {m['name']}: {e}")
+    return info
+
+
 def poster_src(m):
-    urls = [f"https://images.metahub.space/poster/large/{m['id']}/img",
-            f"https://images.metahub.space/poster/medium/{m['id']}/img", m.get("poster")]
+    urls = [m.get("poster"), f"https://images.metahub.space/poster/large/{m['id']}/img",
+            f"https://images.metahub.space/poster/medium/{m['id']}/img"]
     for u in urls:
         if not u:
             continue
@@ -258,7 +332,7 @@ def site(state):
     def manifest(code, base):
         cats = [c for c, on in zip(CATALOGS, code) if on == "1"]
         return {
-            "id": "community.top10.ranked", "version": "1.1.0", "name": "Top 10 Ranked",
+            "id": "community.top10.ranked", "version": "1.2.0", "name": "Top 10 Ranked",
             "description": "Global Daily and Weekly Top 10 movies and series with numbered 1-10 posters. "
                            "Ranked by TMDB worldwide trending. Tap Configure to choose which lists show.",
             "logo": f"{BASE}/logo.png", "resources": ["catalog"], "types": ["movie", "series"],
@@ -267,26 +341,34 @@ def site(state):
             "behaviorHints": {"configurable": True, "configurationRequired": False},
         }
     catalog_files = {}
+    info_cache = {}
     cards = []
     for typ, cid, name, period in CATALOGS:
         data = state.get(period, {})
         stamp = re.sub(r"[^0-9-]", "", data.get("date", "x"))
         metas = []
         for rank, m in enumerate(data.get(typ, []), 1):
-            rel = f"posters/{period}/{stamp}/{typ}-{rank:02d}-{m['id']}.jpg"
+            key = f"{typ}:{m['id']}"
+            if key not in info_cache:
+                info_cache[key] = enrich(m, typ)
+            info = info_cache[key]
+            h = hashlib.md5(json.dumps(info, sort_keys=True).encode()).hexdigest()[:6]
+            rel = f"posters/{period}/{stamp}/{typ}-{rank:02d}-{m['id']}-{h}.jpg"
             src = poster_src(m)
             if src:
                 os.makedirs(os.path.dirname(f"{OUT}/{rel}"), exist_ok=True)
                 with open(f"{OUT}/{rel}", "wb") as f:
-                    f.write(render(src, rank, LABEL[period]))
+                    f.write(render(src, rank, info))
                 url = f"{BASE}/{rel}"
             else:
                 url = m.get("poster")
                 log.append(f"poster missing: {m['name']}")
             metas.append({"id": m["id"], "type": typ, "name": m["name"], "poster": url,
                           "posterShape": "poster", "releaseInfo": m.get("year", ""),
-                          "description": f"#{rank} worldwide "
-                                         f"{'today' if period == 'today' else 'this week'}"})
+                          "genres": [info["genre"]] if info.get("genre") else [],
+                          "imdbRating": info.get("rating", ""),
+                          "description": f"#{rank} worldwide {'today' if period == 'today' else 'this week'}"
+                                         + (f" \u00b7 {info['badge']}" if info.get("badge") else "")})
             cards.append((name, typ, rank, rel if src else None, m["name"]))
         catalog_files[f"catalog/{typ}/{cid}.json"] = {"metas": metas, "cacheMaxAge": 3 * 3600}
 
