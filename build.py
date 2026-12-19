@@ -47,7 +47,7 @@ def get(url, **kw):
             r = client.get(url, **kw)
             if r.status_code == 200:
                 return r
-            err = f"HTTP {r.status_code}"
+            err = f"HTTP {r.status_code} server={r.headers.get('server')} cf={r.headers.get('cf-mitigated')} body={r.text[:160]!r}"
         except Exception as e:  # noqa
             err = repr(e)
         time.sleep(2 + attempt * 4)
@@ -158,9 +158,11 @@ def week_bounds(latest):
 
 def flixpatrol(state):
     ids = state.setdefault("ids", {})
-    date, lists = parse_world(get(FP).text)
+    page = get(FP).text
+    date, lists = parse_world(page)
     if not date or not lists["movie"]:
-        raise RuntimeError("FlixPatrol page had no Top 10 tables")
+        heads = [_text(h)[:80] for h in re.findall(r"<h[1-6][^>]*>(.*?)</h[1-6]>", page, re.S)][:12]
+        raise RuntimeError(f"FlixPatrol page had no Top 10 tables (len={len(page)}, headings={heads})")
     state["today"] = {"date": date, "source": "FlixPatrol", **to_metas(ids, combine(lists))}
     log.append(f"today {date}: {len(lists['movie'])} movie lists, {len(lists['series'])} TV lists")
     start, end = week_bounds(date)
@@ -314,6 +316,8 @@ def main():
                 tmdb(state, stale)
             except Exception as e2:  # noqa
                 log.append(f"TMDB failed: {e2}")
+    os.makedirs("data", exist_ok=True)
+    write("data/last_run.json", {"time": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "log": log})
     if not (state.get("today", {}).get("movie") or state.get("week", {}).get("movie")):
         print("\n".join(log)); sys.exit("no data from any source")
     state["updated"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
