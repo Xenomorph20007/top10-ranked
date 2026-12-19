@@ -1,0 +1,327 @@
+"""Builds the static Top 10 Ranked addon into ./site (served by GitHub Pages).
+
+Source: FlixPatrol worldwide streaming charts (the same source TOP Streaming and TOP X use).
+Every platform's Top 10 Movies / Top 10 TV Shows list on flixpatrol.com/top10/streaming/world/
+is combined with FlixPatrol-style points (#1 = 10 pts ... #10 = 1 pt) into one global list.
+  * Today     = the latest daily chart (job runs every 3 hours).
+  * This week = the last full Monday-Sunday week, 7 daily charts summed (changes every Monday).
+Backup source if FlixPatrol fails: TMDB trending day / week (needs the TMDB_API_KEY secret).
+
+Each run re-renders every poster with its current rank. Poster paths contain the chart date,
+so when the order changes, Stremio and Nuvio fetch the new numbered posters instead of old cached ones.
+"""
+import datetime as dt, html as htmllib, json, os, re, shutil, sys, time, unicodedata
+from urllib.parse import quote
+
+import httpx
+from render import render
+
+BASE = os.environ.get("BASE_URL", "https://xenomorph20007.github.io/top10-ranked").rstrip("/")
+FP = "https://flixpatrol.com/top10/streaming/world/"
+CINEMETA = "https://v3-cinemeta.strem.io"
+TMDB_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36", "Accept-Language": "en-US,en;q=0.9"}
+PREFIX = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("ADDON_PATH", ""))   # secret path from repo secret
+ROOT = "site"
+OUT = f"{ROOT}/{PREFIX}" if PREFIX else ROOT
+if PREFIX:
+    BASE = f"{BASE}/{PREFIX}"
+DATA = "data/state.json"     # committed back to the repo: ID cache + current lists
+
+CATALOGS = [
+    ("movie", "top10-today-movies", "\U0001F525 Top 10 Today", "today"),
+    ("series", "top10-today-series", "\U0001F525 Top 10 Today", "today"),
+    ("movie", "top10-week-movies", "\U0001F4C5 Top 10 This Week", "week"),
+    ("series", "top10-week-series", "\U0001F4C5 Top 10 This Week", "week"),
+]
+LABEL = {"today": "TODAY", "week": "THIS WEEK"}
+client = httpx.Client(headers=UA, timeout=30, follow_redirects=True)
+log = []
+
+
+def get(url, **kw):
+    err = None
+    for attempt in range(3):
+        try:
+            r = client.get(url, **kw)
+            if r.status_code == 200:
+                return r
+            err = f"HTTP {r.status_code}"
+        except Exception as e:  # noqa
+            err = repr(e)
+        time.sleep(2 + attempt * 4)
+    raise RuntimeError(f"{url}: {err}")
+
+
+# ---------------------------------------------------------------- FlixPatrol
+def _text(s):
+    return re.sub(r"\s+", " ", htmllib.unescape(re.sub(r"<[^>]+>", " ", s))).strip()
+
+
+HEAD_RE = re.compile(r"TOP (?:10 )?(Movies|TV Shows) on (.+?) on ([A-Z][a-z]+ \d{1,2}, \d{4})")
+LINK_RE = re.compile(r'<a[^>]*href="(?:https://flixpatrol\.com)?/title/([^"/]+)/"[^>]*>(.*?)</a>', re.S)
+
+
+def parse_world(page):
+    heads = [(m.start(), m.end(), HEAD_RE.search(_text(m.group(1))))
+             for m in re.finditer(r"<h[1-6][^>]*>(.*?)</h[1-6]>", page, re.S)]
+    out, date = {"movie": [], "series": []}, None
+    for i, (start, end, hm) in enumerate(heads):
+        if not hm:
+            continue
+        stop = heads[i + 1][0] if i + 1 < len(heads) else len(page)
+        seen, rows = {}, []
+        for lm in LINK_RE.finditer(page, end, stop):
+            slug, name = lm.group(1), _text(lm.group(2))
+            if slug not in seen:
+                seen[slug] = len(rows)
+                rows.append([slug, name])
+            elif name and not rows[seen[slug]][1]:
+                rows[seen[slug]][1] = name
+            if len(rows) >= 10 and all(r[1] for r in rows):
+                break
+        rows = [r for r in rows[:10] if r[1]]
+        if rows:
+            out["movie" if hm.group(1) == "Movies" else "series"].append(rows)
+            date = date or dt.datetime.strptime(hm.group(3), "%B %d, %Y").date().isoformat()
+    return date, out
+
+
+def combine(lists_by_type):
+    res = {}
+    for typ, lists in lists_by_type.items():
+        pts, best, name, order = {}, {}, {}, {}
+        for rows in lists:
+            for rank, (slug, nm) in enumerate(rows, 1):
+                pts[slug] = pts.get(slug, 0) + 11 - rank
+                best[slug] = min(best.get(slug, 99), rank)
+                name.setdefault(slug, nm)
+                order.setdefault(slug, len(order))
+        top = sorted(pts, key=lambda s: (-pts[s], best[s], order[s]))[:15]   # spares for unmatched titles
+        res[typ] = [{"slug": s, "name": name[s], "points": pts[s]} for s in top]
+    return res
+
+
+def _norm(s):
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def resolve(ids, typ, slug, name):
+    key = f"{typ}:{slug}"
+    if key in ids:
+        return ids[key]
+    ym = re.search(r"-(\d{4})$", slug)
+    year = ym.group(1) if ym and 1900 < int(ym.group(1)) < 2100 else None
+    q = re.sub(r"\s*\((?:International Cut|[^)]*Version)\)", "", name)
+    val = None
+    try:
+        metas = get(f"{CINEMETA}/catalog/{typ}/top/search={quote(q)}.json").json().get("metas", [])
+        def score(im):
+            i, m = im
+            return ((_norm(m.get("name", "")) == _norm(q)) * 2
+                    + bool(year and str(m.get("releaseInfo", "")).startswith(year)), -i)
+        if metas:
+            best = max(enumerate(metas), key=score)[1]
+            if str(best.get("id", "")).startswith("tt"):
+                val = {"id": best["id"], "name": best.get("name", name),
+                       "poster": best.get("poster"), "year": str(best.get("releaseInfo", ""))}
+    except Exception as e:  # noqa
+        log.append(f"cinemeta {name}: {e}")
+    if val:
+        ids[key] = val
+    else:
+        log.append(f"no IMDb match: {typ} {name}")
+    return val
+
+
+def to_metas(ids, combined):
+    out = {}
+    for typ, items in combined.items():
+        metas = []
+        for it in items:
+            m = resolve(ids, typ, it["slug"], it["name"])
+            if m and all(x["id"] != m["id"] for x in metas):
+                metas.append(m)
+            if len(metas) == 10:
+                break
+        out[typ] = metas
+    return out
+
+
+def week_bounds(latest):
+    d = dt.date.fromisoformat(latest)
+    end = d - dt.timedelta(days=(d.weekday() + 1) % 7)   # most recent Sunday <= d
+    return end - dt.timedelta(days=6), end
+
+
+def flixpatrol(state):
+    ids = state.setdefault("ids", {})
+    date, lists = parse_world(get(FP).text)
+    if not date or not lists["movie"]:
+        raise RuntimeError("FlixPatrol page had no Top 10 tables")
+    state["today"] = {"date": date, "source": "FlixPatrol", **to_metas(ids, combine(lists))}
+    log.append(f"today {date}: {len(lists['movie'])} movie lists, {len(lists['series'])} TV lists")
+    start, end = week_bounds(date)
+    key = f"{start}_{end}"
+    if state.get("week", {}).get("key") == key and state["week"].get("movie"):
+        log.append(f"week {key}: unchanged")
+        return
+    agg, days = {"movie": [], "series": []}, 0
+    for i in range(7):
+        day = (start + dt.timedelta(days=i)).isoformat()
+        try:
+            _, l = parse_world(get(f"{FP}{day}/").text)
+            agg["movie"] += l["movie"]; agg["series"] += l["series"]; days += 1
+        except Exception as e:  # noqa
+            log.append(f"week day {day}: {e}")
+        time.sleep(1.5)
+    if days >= 4:
+        state["week"] = {"key": key, "date": end.isoformat(), "source": "FlixPatrol",
+                         **to_metas(ids, combine(agg))}
+        log.append(f"week {key}: built from {days} days")
+
+
+# ---------------------------------------------------------------- TMDB backup
+def tmdb(state, periods):
+    auth = {"Authorization": f"Bearer {TMDB_KEY}"} if len(TMDB_KEY) > 40 else {}
+    params = {} if auth else {"api_key": TMDB_KEY}
+    for period in periods:
+        window = "day" if period == "today" else "week"
+        res = {"date": dt.date.today().isoformat(), "source": "TMDB"}
+        for typ, kind in (("movie", "movie"), ("series", "tv")):
+            items = get(f"https://api.themoviedb.org/3/trending/{kind}/{window}",
+                        params=params, headers=auth).json().get("results", [])
+            metas = []
+            for it in items:
+                ex = get(f"https://api.themoviedb.org/3/{kind}/{it['id']}/external_ids",
+                         params=params, headers=auth).json()
+                if ex.get("imdb_id"):
+                    pp = it.get("poster_path")
+                    metas.append({"id": ex["imdb_id"], "name": it.get("title") or it.get("name"),
+                                  "poster": f"https://image.tmdb.org/t/p/w780{pp}" if pp else None,
+                                  "year": (it.get("release_date") or it.get("first_air_date") or "")[:4]})
+                if len(metas) == 10:
+                    break
+            res[typ] = metas
+        if period == "week":
+            res["key"] = "tmdb-" + res["date"]
+        state[period] = res
+        log.append(f"{period}: TMDB backup used")
+
+
+# ---------------------------------------------------------------- output
+def poster_src(m):
+    urls = [f"https://images.metahub.space/poster/large/{m['id']}/img",
+            f"https://images.metahub.space/poster/medium/{m['id']}/img", m.get("poster")]
+    for u in urls:
+        if not u:
+            continue
+        try:
+            r = client.get(u)
+            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
+                return r.content
+        except Exception:
+            pass
+    return None
+
+
+def write(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+
+
+def site(state):
+    shutil.rmtree(ROOT, ignore_errors=True)
+    os.makedirs(OUT)
+    open(f"{ROOT}/.nojekyll", "w").close()
+    if PREFIX:
+        with open(f"{ROOT}/index.html", "w") as f:
+            f.write("<!doctype html><title>404</title>Not found")
+    shutil.copy("logo.png", f"{OUT}/logo.png")
+    open(f"{OUT}/.nojekyll", "w").close()
+    manifest = {
+        "id": "community.top10.ranked", "version": "1.0.0", "name": "Top 10 Ranked",
+        "description": "Global streaming Top 10 movies and series, today and this week, with numbered "
+                       "1-10 posters. Combined from FlixPatrol charts for Netflix, Prime Video, Disney+, "
+                       "HBO Max, Apple TV+, Paramount+ and more.",
+        "logo": f"{BASE}/logo.png", "resources": ["catalog"], "types": ["movie", "series"],
+        "idPrefixes": ["tt"],
+        "catalogs": [{"type": t, "id": i, "name": n, "extra": []} for t, i, n, _ in CATALOGS],
+        "behaviorHints": {"configurable": False, "configurationRequired": False},
+    }
+    write(f"{OUT}/manifest.json", manifest)
+    cards = []
+    for typ, cid, name, period in CATALOGS:
+        data = state.get(period, {})
+        stamp = re.sub(r"[^0-9-]", "", data.get("date", "x"))
+        metas = []
+        for rank, m in enumerate(data.get(typ, []), 1):
+            rel = f"posters/{period}/{stamp}/{typ}-{rank:02d}-{m['id']}.jpg"
+            src = poster_src(m)
+            if src:
+                os.makedirs(os.path.dirname(f"{OUT}/{rel}"), exist_ok=True)
+                with open(f"{OUT}/{rel}", "wb") as f:
+                    f.write(render(src, rank, LABEL[period]))
+                url = f"{BASE}/{rel}"
+            else:
+                url = m.get("poster")
+                log.append(f"poster missing: {m['name']}")
+            metas.append({"id": m["id"], "type": typ, "name": m["name"], "poster": url,
+                          "posterShape": "poster", "releaseInfo": m.get("year", ""),
+                          "description": f"#{rank} on streaming worldwide "
+                                         f"{'today' if period == 'today' else 'this week'}"})
+            cards.append((name, typ, rank, rel if src else None, m["name"]))
+        write(f"{OUT}/catalog/{typ}/{cid}.json", {"metas": metas, "cacheMaxAge": 3 * 3600})
+    host = BASE.split("://", 1)[1]
+    def rows(name, typ):
+        imgs = "".join(f'<img loading=lazy src="{r}" alt="#{k} {htmllib.escape(n)}">'
+                       for nm, t, k, r, n in cards if nm == name and t == typ and r)
+        return f"<h2>{name.split(' ', 1)[1]} &middot; {'Movies' if typ == 'movie' else 'Series'}</h2><div class=row>{imgs}</div>"
+    body = "".join(rows(n, t) for t, _, n, _ in CATALOGS)
+    page = f"""<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Top 10 Ranked</title><style>
+body{{margin:0;background:#0c1410;color:#eef4ef;font:16px/1.5 system-ui,sans-serif;padding:24px max(4vw,16px)}}
+h1{{font-size:40px;margin:0}}h2{{font-size:22px;margin:28px 0 10px}}.m{{color:#9db0a4}}
+a.b{{display:inline-block;background:#b6f23a;color:#0c1410;font-weight:700;border-radius:8px;padding:12px 18px;margin:12px 0;text-decoration:none}}
+code{{display:block;background:#13201a;border:1px solid #22362b;padding:12px;border-radius:8px;word-break:break-all}}
+.row{{display:flex;gap:10px;overflow-x:auto}}.row img{{height:240px;border-radius:8px}}</style>
+<h1>Top 10 Ranked</h1>
+<p class=m>Today: {state.get('today',{}).get('date','?')} ({state.get('today',{}).get('source','')}) &middot;
+Week ending {state.get('week',{}).get('date','?')} ({state.get('week',{}).get('source','')})</p>
+<a class=b href="stremio://{host}/manifest.json">Install in Stremio</a>
+<p class=m>For Nuvio, paste this into Addons:</p><code>{BASE}/manifest.json</code>{body}</html>"""
+    with open(f"{OUT}/index.html", "w", encoding="utf-8") as f:
+        f.write(page)
+
+
+def main():
+    try:
+        with open(DATA) as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+    try:
+        flixpatrol(state)
+    except Exception as e:  # noqa
+        log.append(f"FlixPatrol failed: {e}")
+        stale = [p for p in ("today", "week")
+                 if state.get(p, {}).get("source") != "FlixPatrol" or not state.get(p, {}).get("movie")]
+        if TMDB_KEY and stale:
+            try:
+                tmdb(state, stale)
+            except Exception as e2:  # noqa
+                log.append(f"TMDB failed: {e2}")
+    if not (state.get("today", {}).get("movie") or state.get("week", {}).get("movie")):
+        print("\n".join(log)); sys.exit("no data from any source")
+    state["updated"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    state["log"] = log[-40:]
+    write(DATA, state)
+    site(state)
+    print("\n".join(log))
+
+
+if __name__ == "__main__":
+    main()
