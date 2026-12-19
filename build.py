@@ -47,7 +47,11 @@ def get(url, **kw):
             r = client.get(url, **kw)
             if r.status_code == 200:
                 return r
+            if r.status_code == 403 and "flixpatrol" in url:
+                raise RuntimeError(f"HTTP 403 (bot check) {url}")
             err = f"HTTP {r.status_code} server={r.headers.get('server')} cf={r.headers.get('cf-mitigated')} body={r.text[:160]!r}"
+        except RuntimeError:
+            raise
         except Exception as e:  # noqa
             err = repr(e)
         time.sleep(2 + attempt * 4)
@@ -189,8 +193,13 @@ def flixpatrol(state):
 def tmdb(state, periods):
     auth = {"Authorization": f"Bearer {TMDB_KEY}"} if len(TMDB_KEY) > 40 else {}
     params = {} if auth else {"api_key": TMDB_KEY}
+    iso = dt.date.today().isocalendar()
+    wkey = f"tmdb-{iso[0]}-W{iso[1]:02d}"
     for period in periods:
         window = "day" if period == "today" else "week"
+        if period == "week" and state.get("week", {}).get("key") == wkey and state["week"].get("movie"):
+            log.append("week: TMDB list for this week already built")
+            continue
         res = {"date": dt.date.today().isoformat(), "source": "TMDB"}
         for typ, kind in (("movie", "movie"), ("series", "tv")):
             items = get(f"https://api.themoviedb.org/3/trending/{kind}/{window}",
@@ -208,9 +217,11 @@ def tmdb(state, periods):
                     break
             res[typ] = metas
         if period == "week":
-            res["key"] = "tmdb-" + res["date"]
+            res["key"] = wkey
+            monday = dt.date.today() - dt.timedelta(days=dt.date.today().weekday())
+            res["date"] = monday.isoformat()
         state[period] = res
-        log.append(f"{period}: TMDB backup used")
+        log.append(f"{period}: TMDB trending ({window}) used")
 
 
 # ---------------------------------------------------------------- output
@@ -246,9 +257,8 @@ def site(state):
     open(f"{OUT}/.nojekyll", "w").close()
     manifest = {
         "id": "community.top10.ranked", "version": "1.0.0", "name": "Top 10 Ranked",
-        "description": "Global streaming Top 10 movies and series, today and this week, with numbered "
-                       "1-10 posters. Combined from FlixPatrol charts for Netflix, Prime Video, Disney+, "
-                       "HBO Max, Apple TV+, Paramount+ and more.",
+        "description": "Global Top 10 movies and series, today and this week, with numbered 1-10 "
+                       "posters. Ranked by TMDB worldwide trending (FlixPatrol charts when reachable).",
         "logo": f"{BASE}/logo.png", "resources": ["catalog"], "types": ["movie", "series"],
         "idPrefixes": ["tt"],
         "catalogs": [{"type": t, "id": i, "name": n, "extra": []} for t, i, n, _ in CATALOGS],
@@ -273,7 +283,7 @@ def site(state):
                 log.append(f"poster missing: {m['name']}")
             metas.append({"id": m["id"], "type": typ, "name": m["name"], "poster": url,
                           "posterShape": "poster", "releaseInfo": m.get("year", ""),
-                          "description": f"#{rank} on streaming worldwide "
+                          "description": f"#{rank} worldwide "
                                          f"{'today' if period == 'today' else 'this week'}"})
             cards.append((name, typ, rank, rel if src else None, m["name"]))
         write(f"{OUT}/catalog/{typ}/{cid}.json", {"metas": metas, "cacheMaxAge": 3 * 3600})
@@ -311,6 +321,8 @@ def main():
         log.append(f"FlixPatrol failed: {e}")
         stale = [p for p in ("today", "week")
                  if state.get(p, {}).get("source") != "FlixPatrol" or not state.get(p, {}).get("movie")]
+        if not TMDB_KEY:
+            log.append("TMDB_API_KEY secret is not set")
         if TMDB_KEY and stale:
             try:
                 tmdb(state, stale)
