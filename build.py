@@ -391,7 +391,7 @@ def site(state):
     def rows(name, typ):
         imgs = "".join(f'<img loading=lazy src="{BASE}/{r}" alt="#{k} {htmllib.escape(n)}">'
                        for nm, t, k, r, n in cards if nm == name and t == typ and r)
-        return f"<h2>{name.split(' ', 1)[1]}</h2><div class=row>{imgs}</div>"
+        return f"<h2>{name}</h2><div class=row>{imgs}</div>"
     css = """body{margin:0;background:#0c1410;color:#eef4ef;font:16px/1.5 system-ui,sans-serif;padding:24px max(4vw,16px)}
 h1{font-size:36px;margin:0}h2{font-size:22px;margin:28px 0 10px}.m{color:#9db0a4}
 a.b,button.b{display:inline-block;background:#b6f23a;color:#0c1410;font-weight:700;border:0;border-radius:10px;padding:14px 18px;margin:10px 8px 0 0;text-decoration:none;font-size:16px}

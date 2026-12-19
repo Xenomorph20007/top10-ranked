@@ -13,7 +13,7 @@ F = lambda w, s: ImageFont.truetype(os.path.join(HERE, "fonts", f"Inter-{w}.ttf"
 
 W, H = 600, 900
 PW, PH = 430, 645            # poster size inside the tile
-PX, PY = W - PW, 52         # poster position (right side)
+PX, PY = W - PW, 36         # poster position (right side)
 RED = (229, 9, 20)
 STAR = (245, 197, 24)
 
@@ -69,9 +69,9 @@ def render(poster_bytes, rank, info=None):
     # --- red badge sitting on the bottom edge
     badge = info.get("badge")
     if badge:
-        fb = F(800, 30)
+        fb = F(800, 44)
         tw = fb.getlength(badge)
-        bw, bh = tw + 40, 50
+        bw, bh = tw + 44, 66
         bx = PX + (PW - bw) / 2
         by = PY + PH - bh + 4
         d.rounded_rectangle((bx, by, bx + bw, by + bh), 8, fill=RED)
@@ -84,19 +84,19 @@ def render(poster_bytes, rank, info=None):
         parts.append(("t", genre))
     if rating:
         if parts:
-            parts.append(("t", "  \u00b7  "))
+            parts.append(("t", " \u00b7 "))
         parts.append(("star", None))
         parts.append(("t", f" {rating}"))
     if parts:
-        fi = F(600, 34)
-        widths = [fi.getlength(v) if k == "t" else 30 for k, v in parts]
+        fi = F(800, 46)
+        widths = [fi.getlength(v) if k == "t" else 42 for k, v in parts]
         cx = PX + (PW - sum(widths)) / 2
-        base_y = PY + PH + 92
+        base_y = PY + PH + 118
         for (k, v), w_ in zip(parts, widths):
             if k == "t":
                 d.text((cx, base_y), v, font=fi, fill=(210, 210, 210), anchor="ls")
             else:
-                _star(d, cx + 14, base_y - 12, 14, STAR)
+                _star(d, cx + 19, base_y - 16, 19, STAR)
             cx += w_
 
     out = io.BytesIO()
