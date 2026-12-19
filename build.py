@@ -353,7 +353,7 @@ def site(state):
                 info_cache[key] = enrich(m, typ)
             info = info_cache[key]
             h = hashlib.md5(json.dumps(info, sort_keys=True).encode()).hexdigest()[:6]
-            rel = f"posters/{period}/{stamp}/{typ}-{rank:02d}-{m['id']}-{h}.jpg"
+            rel = f"posters/{period}/{stamp}/s2-{typ}-{rank:02d}-{m['id']}-{h}.jpg"
             src = poster_src(m)
             if src:
                 os.makedirs(os.path.dirname(f"{OUT}/{rel}"), exist_ok=True)
