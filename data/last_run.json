@@ -1,1 +1,1 @@
-{"time":"2026-12-19T14:09:29+00:00","log":["FlixPatrol failed: https://flixpatrol.com/top10/streaming/world/: HTTP 403 server=cloudflare cf=challenge body='<!DOCTYPE html><html lang=\"en-US\"><head><title>Just a moment...</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\"><meta http-equiv=\"X-UA'"]}
+{"time":"2026-12-19T14:11:21+00:00","log":["FlixPatrol failed: HTTP 403 (bot check) https://flixpatrol.com/top10/streaming/world/","TMDB_API_KEY secret is not set"]}
