@@ -302,7 +302,7 @@ code{{display:block;background:#13201a;border:1px solid #22362b;padding:12px;bor
 .row{{display:flex;gap:10px;overflow-x:auto}}.row img{{height:240px;border-radius:8px}}</style>
 <h1>Top 10 Ranked</h1>
 <p class=m>Today: {state.get('today',{}).get('date','?')} ({state.get('today',{}).get('source','')}) &middot;
-Week ending {state.get('week',{}).get('date','?')} ({state.get('week',{}).get('source','')})</p>
+Week of {state.get('week',{}).get('date','?')} ({state.get('week',{}).get('source','')})</p>
 <a class=b href="stremio://{host}/manifest.json">Install in Stremio</a>
 <p class=m>For Nuvio, paste this into Addons:</p><code>{BASE}/manifest.json</code>{body}</html>"""
     with open(f"{OUT}/index.html", "w", encoding="utf-8") as f:
