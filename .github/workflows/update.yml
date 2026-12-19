@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -51,4 +51,10 @@ jobs:
           path: site
       - if: steps.build.outcome == 'success'
         id: deploy
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+      - if: steps.build.outcome == 'success' && steps.deploy.outcome == 'failure'
+        run: sleep 30
+      - if: steps.build.outcome == 'success' && steps.deploy.outcome == 'failure'
+        id: deploy2
         uses: actions/deploy-pages@v4

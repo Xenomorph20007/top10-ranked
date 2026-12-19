@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import httpx
 import hashlib
-from render_nf import render
+from render import render
 
 BASE = os.environ.get("BASE_URL", "https://xenomorph20007.github.io/top10-ranked").rstrip("/")
 FP = "https://flixpatrol.com/top10/streaming/world/"
@@ -358,7 +358,7 @@ def site(state):
             if src:
                 os.makedirs(os.path.dirname(f"{OUT}/{rel}"), exist_ok=True)
                 with open(f"{OUT}/{rel}", "wb") as f:
-                    f.write(render(src, rank, info))
+                    f.write(render(src, rank, LABEL[period], info))
                 url = f"{BASE}/{rel}"
             else:
                 url = m.get("poster")
